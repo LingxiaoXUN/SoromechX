@@ -1,0 +1,149 @@
+classdef AssemblerField
+    % CORE.ASSEMBLERFIELD
+    % 基于 Scene + Field 分组的装配器（内部能量部分，field 驱动版）。
+    %
+    % 现在支持两种类型的 FieldBase 子类：
+    %   1) element-based 场（如内部弹性力）：
+    %        - fld.elemIds 非空
+    %        - 需要实现：
+    %              [Re_full, Ke_full] = fld.computeElementContribution(elem, topo, dofState, material, mode_dexp)
+    %        - Assembler 使用 DOFManager.getElementDofMap(elem) 做 DOF 装配
+    %
+    %   2) node-based 场（如节点外力场）：
+    %        - fld.nodeIds 非空（为该 SceneObject 内部的“局部节点编号”）
+    %        - 需要实现：
+    %              [Rloc, Kloc] = fld.computeNodeContribution(localNodeId, dofState, globalNodeId)
+    %        - Assembler 直接用 DOFManager.nodeDofGlob{node} 做 DOF 装配
+    %
+    % 统一遍历逻辑：
+    %   for each SceneObject (oi)
+    %       for each Field (fld)
+    %           if fld.elemIds 非空 -> 走 element-based 装配
+    %           if fld.nodeIds 非空 -> 走 node-based 装配
+    %
+    % 当前接口：
+    %   [R, K] = core.AssemblerField.assembleInternal(scene, assembled, dofMan, mode_dexp)
+
+    methods (Static)
+        function [R, K] = computeResidualHessian(scene, assembled, dofMan, mode_dexp)
+            if nargin < 4 || isempty(mode_dexp)
+                mode_dexp = 'ad4';
+            end
+
+            % -------- 基本数据提取 --------
+            elements  = assembled.elements;   % 全局 element 列表（1..Etot）
+            state     = assembled.state;      % core.State，全局状态
+            params    = assembled.params;     % core.Params，全局参数
+            topo      = assembled.topo;       % core.Topology，全局拓扑
+
+            maps = assembled.maps;
+            if ~isfield(maps, 'elemOffset')
+                error('AssemblerField: assembled.maps.elemOffset 缺失。');
+            end
+            if ~isfield(maps, 'nodeOffset')
+                error('AssemblerField: assembled.maps.nodeOffset 缺失。');
+            end
+            elemOffset = maps.elemOffset;     % 1 x nObj，每个物体的单元全局偏移
+            nodeOffset = maps.nodeOffset;     % 1 x nObj，每个物体的节点全局偏移
+
+            % ★ 统一自由度容器
+            dofState = core.DOFState(state, params);
+
+            % 全局自由 DOF 数
+            nTot = dofMan.getTotalDofs();
+            R    = zeros(nTot, 1);
+            K    = zeros(nTot, nTot);
+
+            % -------- 遍历 Scene 中的所有物体 / field --------
+            nObj = numel(scene.objects);
+            for oi = 1:nObj
+                so   = scene.objects{oi};
+                eOff = elemOffset(oi);    % 本物体在全局单元序号中的偏移
+                nOff = nodeOffset(oi);    % 本物体在全局节点序号中的偏移
+
+                fs = so.fields;
+                if isempty(fs)
+                    continue;
+                end
+
+                for fi = 1:numel(fs)
+                    fld = fs{fi};
+
+                    % ==================================================
+                    % 1) element-based 场：有 elemIds 的 field
+                    % ==================================================
+                    if isprop(fld, 'elemIds') && ~isempty(fld.elemIds)
+                        elemIdsLocal = fld.elemIds;
+
+                        for k = 1:numel(elemIdsLocal)
+                            eL = elemIdsLocal(k);    % 本物体内部局部单元编号（1..Ne_i）
+                            eG = eOff + eL;          % 对应的全局单元编号
+
+                            if eG < 1 || eG > numel(elements)
+                                error('AssemblerField: 全局单元索引 eG=%d 越界（1..%d）。', ...
+                                      eG, numel(elements));
+                            end
+
+                            elem = elements{eG};
+
+                            % 调用 field 的 computeElementContribution
+                            if ismethod(fld, 'computeElementContribution')
+                                [Re_full, Ke_full] = fld.computeElementContribution( ...
+                                    elem, topo, dofState, mode_dexp);
+                            else
+                                error(['AssemblerField: field "%s" 声称有 elemIds，', ...
+                                       '但未实现 computeElementContribution。'], class(fld));
+                            end
+
+                            % --- DOF 装配（复用 DOFManager 的映射逻辑） ---
+                            map = dofMan.getElementDofMap(elem);
+                            loc = map.local;
+                            glo = map.global;
+
+                            Re = Re_full(loc);
+                            Ke = Ke_full(loc, loc);
+
+                            R(glo)      = R(glo) + Re;
+                            K(glo, glo) = K(glo, glo) + Ke;
+                        end
+                    end
+
+                    % ==================================================
+                    % 2) node-based 场：有 nodeIds 的 field（外力等）
+                    % ==================================================
+                    if isprop(fld, 'nodeIds') && ~isempty(fld.nodeIds)
+                        nodeIdsLocal = fld.nodeIds;
+
+                        if ~ismethod(fld, 'computeNodeContribution')
+                            error(['AssemblerField: field "%s" 声称有 nodeIds，', ...
+                                   '但未实现 computeNodeContribution。'], class(fld));
+                        end
+
+                        for k = 1:numel(nodeIdsLocal)
+                            nL = nodeIdsLocal(k);     % 物体内局部节点编号（1..Nn_i）
+                            nG = nOff + nL;           % 全局节点编号
+
+                            % 让 field 基于 DOFState + globalNodeId 计算该节点的局部 R,K
+                            [Rloc, Kloc] = fld.computeNodeContribution(nL, dofState, nG);
+
+                            % ==== 用 DOFManager.nodeDofGlob 做 DOF 映射 ====
+                            glob = dofMan.nodeDofGlob{nG};   % dim_node x 1，全局 DOF 编号，0 表示被固定
+                            mask = (glob ~= 0);              % 只装配自由 DOF
+
+                            gloNode = glob(mask);            % 该节点的自由 DOF 全局索引
+
+                            % 注意：Rloc / Kloc 是按“该节点局部 DOF 顺序”给出的
+                            R_node_free = Rloc(mask);
+                            K_node_free = Kloc(mask, mask);
+
+                            R(gloNode)          = R(gloNode) + R_node_free;
+                            K(gloNode, gloNode) = K(gloNode, gloNode) + K_node_free;
+                        end
+                    end
+
+                end
+            end
+        end
+    end
+
+end

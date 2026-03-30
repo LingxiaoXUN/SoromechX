@@ -1,0 +1,87 @@
+classdef NodeRelativePoseConstraint < constraint.ConstraintBase
+    % 完整 SE(3) 位姿约束:
+    %   log( T_i^{-1} T_j * inv(Tdes) ) = 0
+    %
+    % 维度：6
+    % 可用于：
+    %   - 焊接（Tdes = I）
+    %   - 限制姿态差（Tdes 为固定相对位姿）
+    %   - 铰链约束的子部分
+
+    properties
+        nodeI   % global node index
+        nodeJ
+        Tdes    % desired relative pose (4x4)
+        dexpMode = 'ad4';   % 使用你系统里的 ad4 或 expm-based
+    end
+
+    methods
+        function obj = NodeRelativePoseConstraint(nodeI, nodeJ, Tdes)
+            if nargin < 3
+                Tdes = eye(4);
+            end
+            obj@constraint.ConstraintBase(6);
+            obj.nodeI = nodeI;
+            obj.nodeJ = nodeJ;
+            obj.Tdes  = Tdes;
+        end
+
+        function [C, J] = evaluate(obj, dofState, dofMan)
+            % evaluate — 基于 DOFState 的相对位姿约束评估（支持 BC 固定 DOF）
+            %
+            % 输出：
+            %   C : 6x1
+            %   J : 6 x nFree sparse（只对自由 DOF 装配）
+
+            i = obj.nodeI;
+            j = obj.nodeJ;
+
+            % 取节点位姿
+            Ti = dofState.getNodePoseSE3(i);
+            Tj = dofState.getNodePoseSE3(j);
+
+            % 误差变换：E = T_i^{-1} * T_j * Tdes^{-1}
+            E = Ti \ Tj / obj.Tdes;
+
+            % 6x1 twist error
+            xi = se3.SE3.log(E);
+            C  = xi;
+
+            % dexp^{-1}（按你原来的模式）
+            dexpInv = se3.dexpInv(xi, obj.dexpMode);  % 6x6
+
+            % Ad_{E^{-1}}
+            Ad_E_inv = se3.SE3.Ad(inv(E));
+
+            % 局部 Jacobian（对 node i/j 的局部 6DOF）
+            Ji_local = -dexpInv * Ad_E_inv;  % 6x6
+            Jj_local =  dexpInv;             % 6x6
+
+            % 全局 Jacobian（对自由 DOF）
+            nFree = dofMan.getTotalDofs();
+            J     = sparse(6, nFree);
+
+            dofs_i = dofMan.getNodeGlobalDofs(i, 1:6);
+            dofs_j = dofMan.getNodeGlobalDofs(j, 1:6);
+
+            dofs_i = dofs_i(:).';
+            dofs_j = dofs_j(:).';
+
+            % 只装配自由列（dof>0）
+            keep_i = (dofs_i > 0);
+            if any(keep_i)
+                J(:, dofs_i(keep_i)) = J(:, dofs_i(keep_i)) + Ji_local(:, keep_i);
+            end
+
+            keep_j = (dofs_j > 0);
+            if any(keep_j)
+                J(:, dofs_j(keep_j)) = J(:, dofs_j(keep_j)) + Jj_local(:, keep_j);
+            end
+
+            % 可选一致性提示：若 J 全零但 C 非零，则约束在当前 BC 下不可满足
+            % if nnz(J) == 0 && norm(C) > 1e-12
+            %     warning('NodeRelativePoseConstraint: J is zero but C is nonzero (unsatisfiable under BC).');
+            % end
+        end
+    end
+end

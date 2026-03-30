@@ -1,0 +1,184 @@
+function msh = createRodMesh(varargin)
+%CREATERODMESH  生成适配 SoRoMech 引擎的 Cosserat rod Mesh（纯 name-value 接口）。
+%
+%   msh = createRodMesh( ...
+%       'Ne',       Ne,        ...   % 单元数量（必填）
+%       'ElemType', elemType,  ...   % 单元类型（必填）
+%       'T0',       T0,        ...   % 第一个节点的 SE(3) 位姿 4x4（必填）
+%       'E',        E,         ...   % 杨氏模量（必填）
+%       'L',        L,         ...   % 杆总长（默认 1.0）
+%       'r',        r,         ...   % 截面半径（默认 1e-3）
+%       'nu',       nu,        ...   % 泊松比（默认 0.3）
+%       'Name',     name);           % mesh 名称（可选）
+%
+% 输入参数说明（全部为 name-value）：
+%   'Ne'       : 单元数量（正整数，必填）
+%   'ElemType' : 单元类型字符串（必填）：
+%                  - 'const' / 'constant' / 'RodElementConst'
+%                  - 'linear' / 'RodElementLinear'
+%   'T0'       : 4x4 SE(3) 矩阵，第一个节点的世界位姿（必填）
+%   'E'        : 杨氏模量（必填，标量）
+%   'L'        : 杆总长（标量，默认 1.0）
+%   'r'        : 截面半径（标量，默认 1e-3）
+%   'nu'       : 泊松比（标量，默认 0.3）
+%   'Name'     : mesh 名称字符串（默认 ""）
+%
+% 输出：
+%   msh : mesh.Mesh 对象，内部包含：
+%           - topo      : core.Topology（均匀杆）
+%           - elements  : elem.RodElementConst / elem.RodElementLinear
+%           - material  : core.Material（K, xiNat）
+%           - dofState  : core.DOFState（节点 SE3 + 内部 DOF）
+%
+% 约定：
+%   - 杆沿着 T0 的局部 z 轴生成，初始配置为笔直杆：
+%       Rj = R0
+%       pj = p0 + (j-1)*h * R0*[0;0;1]
+%   - 自然应变 xi_nat = [0;0;0; 0;0;1]（单位 z 方向伸长），
+%     所以每个单元的 rest 配置就是长度 h 的直段。
+
+    %% ------------- 1. 解析 name-value 参数 -------------
+    p = inputParser;
+    p.FunctionName = 'createRodMesh';
+
+    % 必填参数设为默认 []，后面手动检查
+    p.addParameter('Ne',       [], @(x)isnumeric(x) && isscalar(x));
+    p.addParameter('ElemType', [], @(x)ischar(x) || isstring(x));
+    p.addParameter('T0',       [], @(x)isnumeric(x) && isequal(size(x),[4,4]));
+    p.addParameter('E',        [], @(x)isnumeric(x) && isscalar(x));
+    p.addParameter('rho',        [], @(x)isnumeric(x) && isscalar(x));
+
+    % 可选参数有默认值
+    p.addParameter('L',    1.0,  @(x)isnumeric(x) && isscalar(x) && x>0);
+    p.addParameter('r',    1e-3, @(x)isnumeric(x) && isscalar(x) && x>0);
+    p.addParameter('nu',   0.3,  @(x)isnumeric(x) && isscalar(x));
+    p.addParameter('Name', "",   @(x)ischar(x) || isstring(x));
+
+    p.parse(varargin{:});
+    opts = p.Results;
+
+    % 必填项检查
+    if isempty(opts.Ne)
+        error('createRodMesh: 缺少必填参数 ''Ne''。');
+    end
+    if isempty(opts.ElemType)
+        error('createRodMesh: 缺少必填参数 ''ElemType''。');
+    end
+    if isempty(opts.T0)
+        error('createRodMesh: 缺少必填参数 ''T0''。');
+    end
+    if isempty(opts.E)
+        error('createRodMesh: 缺少必填参数 ''E''。');
+    end
+    if isempty(opts.rho)
+        error('createRodMesh: 缺少必填参数 ''rho''。');
+    end
+
+    Ne       = round(opts.Ne);
+    elemType = opts.ElemType;
+    T0       = opts.T0;
+    E        = opts.E;
+    rho        = opts.rho;
+    L        = opts.L;
+    r        = opts.r;
+    nu       = opts.nu;
+    nameStr  = string(opts.Name);
+
+    %% ------------- 2. 基本检查 -------------
+    if Ne < 1
+        error('createRodMesh: Ne 必须是正整数。');
+    end
+    if ~isequal(size(T0), [4,4])
+        error('createRodMesh: T0 必须是 4x4 的 SE(3) 矩阵。');
+    end
+
+    %% ------------- 3. 单元拓扑 & 长度 -------------
+    Nn = Ne + 1;
+
+    % 线性杆：E = [1 2; 2 3; ...]
+    Econn = [(1:Ne)', (2:Ne+1)'];
+
+    h = (L / Ne) * ones(Ne,1);
+
+    topo = core.Topology(Econn, h);
+
+    %% ------------- 4. 材料：刚度矩阵 K & 自然应变 xiNat -------------
+    % 几何参数（圆截面）
+    A  = pi * r^2;
+    Iy = pi * r^4 / 4;
+    Iz = Iy;
+    Jx = pi * r^4 / 2;          % 圆截面扭转惯性
+
+    % 剪切模量
+    G  = E / (2*(1+nu));
+
+    % 刚度矩阵 K （Cosserat rod 常见排序：[Mx, My, Mz, Nn, Ns, Nt]）
+    K = diag([ G*Jx, E*Iy, E*Iz,  E*A, G*A, G*A ]);
+
+    % 质量矩阵 K （Cosserat rod 常见排序：[Mx, My, Mz, Nn, Ns, Nt]）
+    K = diag([ G*Jx, E*Iy, E*Iz,  E*A, G*A, G*A ]);
+
+    % 自然应变：直杆 + 轴向单位伸长
+    xiNat = [0;0;0; 0;0;1];
+
+    %% ------------- 5. 元素类型映射 -------------
+    et = lower(string(elemType));
+    switch et
+        case {"const","constant","elem.rodelementconst","rodelementconst"}
+            elemClass = 'elem.RodElementConst';
+        case {"linear","elem.rodelementlinear","rodelementlinear","lin"}
+            elemClass = 'elem.RodElementLinear';
+        otherwise
+            error('createRodMesh: 不支持的 ElemType = "%s".', elemType);
+    end
+
+    elems = cell(Ne,1);
+    for e = 1:Ne
+        % 这里假定 Rod element 构造函数支持 (eId, topo) 这种形式；
+        % 如果你现在是 (eId, topo, mat)，可以把 K/xiNat 打包成 mat 传进去，
+        % 或者改成下面这种后期赋值：
+        mat.K     = K;
+        mat.xiNat = xiNat;
+        mat.M = M;
+        elem = feval(elemClass, e, topo, mat);
+        elems{e} = elem;
+    end
+
+    %% ------------- 6. 构造 Mesh（内部会创建 elements + DOFState） -------------
+    % 假设 mesh.Mesh(topo, material, elemSpec) 会：
+    %   - 为每个单元 feval(elemClass, e, topo, material) 创建 element
+    %   - 基于 element.getDofStructure / getDofManifold 自动创建 dofState
+    msh = mesh.Mesh(topo, mat, elemClass);
+
+    if strlength(nameStr) > 0
+        msh.name = nameStr;
+    end
+
+    ds = msh.dofState;
+
+    %% ------------- 7. 设置节点初始位姿（沿 T0 的 z 方向拉直）-------------
+    R0 = T0(1:3,1:3);
+    p0 = T0(1:3,4);
+    h0 = h(1);   % 均匀单元，随便拿一个
+
+    for j = 1:Nn
+        pj = p0 + (j-1)*h0 * (R0*[0;0;1]);
+        Tj = [R0, pj; 0 0 0 1];
+
+        if ismethod(ds, 'setNodeConfig')
+            ds.setNodeConfig(j, Tj);
+        elseif ismethod(ds, 'setNodeConfigFromPose')
+            ds.setNodeConfigFromPose(j, Tj);
+        else
+            % 如果你还没写 setter，可以在 DOFState 里补一个：
+            %   - 比如用 manifold.log(T) 存到 nodeConfig{j} 里。
+            warning(['createRodMesh: DOFState 未实现 setNodePoseSE3 / setNodeConfigFromPose，' ...
+                     '未显式设置节点 %d 的位姿。'], j);
+            break;
+        end
+    end
+
+    % 内部 DOF（线应变 a_e）默认由 DOFState 初始化为 0 即可，
+    % 对于常应变单元则没有内部 DOF，这里不做处理。
+
+end

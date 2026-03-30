@@ -1,0 +1,173 @@
+function M = makeCylShellRodNet(nTheta, nZ, R, H, varargin)
+%MAKECYLSHELLRODNET Generate a cylindrical shell rod network + quad mesh.
+%
+%   M = makeCylShellRodNet(nTheta, nZ, R, H, ...)
+%
+% Name-Value:
+%   'CenterZ' (logical, default true)
+%       If true, z \in [-H/2, H/2], otherwise z \in [0, H].
+%   'Pattern' (char/string, default 'orthogonal')
+%       'orthogonal' : 普通“横平竖直”网格
+%       'diamond2'   : 两族螺旋线形成的菱形网格（所有杆都是斜的）
+%
+% Outputs:
+%   M.nodes  (N x 3)  : node coordinates on cylindrical surface
+%   M.E      (Ne x 2) : rod edges (轴向 + 周向邻接拓扑)
+%   M.h      (1 x Ne) : edge lengths
+%   M.quads  (Nq x 4) : quadrilateral connectivity
+%   以及一些辅助字段
+
+    %% ---- Parse inputs ----
+    p = inputParser;
+    addRequired(p, 'nTheta', @(x) validateattributes(x, {'numeric'}, {'scalar','integer','>=',3}));
+    addRequired(p, 'nZ',     @(x) validateattributes(x, {'numeric'}, {'scalar','integer','>=',1}));
+    addRequired(p, 'R',      @(x) validateattributes(x, {'numeric'}, {'scalar','positive'}));
+    addRequired(p, 'H',      @(x) validateattributes(x, {'numeric'}, {'scalar','positive'}));
+    addParameter(p, 'CenterZ', true, @(x) islogical(x) && isscalar(x));
+    addParameter(p, 'Pattern', 'orthogonal', @(s) ischar(s) || isstring(s));
+
+    parse(p, nTheta, nZ, R, H, varargin{:});
+    centerZ = p.Results.CenterZ;
+    pattern = lower(string(p.Results.Pattern));
+
+    nRings = nZ + 1;      % “层数”索引 j=1..nRings
+    N      = nTheta * nRings;
+
+    nodes = zeros(N, 3);
+    idx   = @(i,j) (j-1)*nTheta + i;  % i=1..nTheta, j=1..nRings
+
+    %% ---- 1. Node coordinates ----
+    switch pattern
+        case "orthogonal"
+            % 标准：每圈同一个 z，theta 均匀
+            dtheta = 2*pi / nTheta;
+            for j = 1:nRings
+                if centerZ
+                    z = -H/2 + H * (j-1) / nZ;
+                else
+                    z = H * (j-1) / nZ;
+                end
+                for i = 1:nTheta
+                    theta = dtheta * (i-1);
+                    x = R * cos(theta);
+                    y = R * sin(theta);
+                    nodes(idx(i,j),:) = [x, y, z];
+                end
+            end
+
+        case "diamond2"
+            % 菱形网格：用 (u,v) -> (theta,z) 映射，
+            % u-lines / v-lines 都是螺旋线，所有边都是斜的。
+            %
+            % 离散参数：
+            %   u_i  ~ 周向采样
+            %   v_j  ~ 另一组参数采样（类似轴向）
+            % 矩形拓扑：i=1..nTheta, j=1..nRings
+            % 映射：
+            %   u_i = 2π * (i-1)/nTheta
+            %   v_j = 2π * (j-1)/nRings
+            %   theta = (u_i + v_j)/2
+            %   z_raw = v_j - u_i  ∈ (-2π, 2π)
+            %   z = scale * z_raw，把范围压到 [-H/2, H/2] 或 [0,H]
+            dtheta_u = 2*pi / nTheta;
+            dtheta_v = 2*pi / nRings;
+
+            % z_raw 最大约为 2π，最小约 -2π，因此 scale 设为 H/(4π) 刚好把 [-2π,2π] 映射到 [-H/2,H/2]
+            scale = H / (4*pi);
+
+            for j = 1:nRings
+                vj = dtheta_v * (j-1);
+                for i = 1:nTheta
+                    ui = dtheta_u * (i-1);
+
+                    theta = 0.5*(ui + vj);
+                    z_raw = vj - ui;
+                    z     = scale * z_raw;   % 默认是中心对称 [-H/2,H/2] 附近
+
+                    if ~centerZ
+                        % 平移到大致 [0,H] 范围
+                        z = z + H/2;
+                    end
+
+                    x = R * cos(theta);
+                    y = R * sin(theta);
+
+                    nodes(idx(i,j),:) = [x, y, z];
+                end
+            end
+
+        otherwise
+            error('makeCylShellRodNet: unknown Pattern "%s".', pattern);
+    end
+
+    %% ---- 2. Quad connectivity (拓扑按矩形来) ----
+    nQuads = nTheta * nZ;
+    quads  = zeros(nQuads, 4);
+    q = 1;
+    for j = 1:nZ        % between "layer" j and j+1
+        for i = 1:nTheta
+            i2 = mod(i, nTheta) + 1;
+            n1 = idx(i,  j);
+            n2 = idx(i2, j);
+            n3 = idx(i2, j+1);
+            n4 = idx(i,  j+1);
+            quads(q,:) = [n1, n2, n3, n4];
+            q = q + 1;
+        end
+    end
+
+    %% ---- 3. Rod edges：还是“矩形拓扑”的相邻点 ----
+    % 纵向边： (i,j) -> (i,j+1)
+    % 周向边： (i,j) -> (i+1,j)（周向循环）
+    % 注意：几何坐标已经改变，所以这两类边都变成螺旋线，不再“竖直/水平”。
+    nAxialEdges  = nTheta * nZ;
+    nCircEdges   = nTheta * nRings;
+    Ne           = nAxialEdges + nCircEdges;
+    E            = zeros(Ne, 2);
+
+    e = 1;
+    % axial-like edges
+    for j = 1:nZ
+        for i = 1:nTheta
+            E(e,:) = [idx(i,j), idx(i,j+1)];
+            e = e + 1;
+        end
+    end
+    % circumferential-like edges
+    for j = 1:nRings
+        for i = 1:nTheta
+            i2 = mod(i, nTheta) + 1;
+            E(e,:) = [idx(i,j), idx(i2,j)];
+            e = e + 1;
+        end
+    end
+
+    %% ---- 4. Edge lengths ----
+    h = zeros(1, Ne);
+    for ee = 1:Ne
+        p1 = nodes(E(ee,1), :).';
+        p2 = nodes(E(ee,2), :).';
+        h(ee) = norm(p2 - p1);
+    end
+
+    %% ---- 5. Boundary sets ----
+    bottomNodes = zeros(nTheta,1);
+    topNodes    = zeros(nTheta,1);
+    for i = 1:nTheta
+        bottomNodes(i) = idx(i, 1);
+        topNodes(i)    = idx(i, nRings);
+    end
+
+    %% ---- 6. Pack output ----
+    M = struct();
+    M.nodes       = nodes;
+    M.E           = E;
+    M.h           = h;
+    M.quads       = quads;
+    M.nTheta      = nTheta;
+    M.nZ          = nZ;
+    M.R           = R;
+    M.H           = H;
+    M.bottomNodes = bottomNodes;
+    M.topNodes    = topNodes;
+end
